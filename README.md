@@ -399,6 +399,20 @@ npm run demo
 node plugin_api_demo/stream_api.js
 ```
 
+不配置源时，默认读取 `http://localhost:34567/json/zaihuapd?limit=1`。单个源仍可通过 `TG_SOURCE_URL` 指定；多个源使用 `TG_SOURCE_URLS`，值为 **JSON 字符串数组**：
+
+```bash
+TG_SOURCE_URLS='["http://localhost:34567/json/zaihuapd?limit=1","http://localhost:34567/json/ce_observe?limit=1"]' \
+node plugin_api_demo/stream_api.js
+```
+
+- 只启动一个 Node 服务：每个源独立轮询和去重，再汇入同一个 `/pull` 消息队列；一个源失败不会阻塞其他源。
+- **手机端继续使用原来的一个 stream 任务**，不用修改 `request.url`、目标会话或 `cursorFile`。服务器 IP 和 `PORT` 保持原值即可；所有源发往该任务配置的目标会话。
+- 配置优先级：`TG_SOURCE_URLS` > `TG_SOURCE_URL` > 默认源。重复 URL 会去重；无效 JSON、空数组或非 HTTP/HTTPS 地址会报错并退出，避免错误配置下继续运行。
+- 每个源默认使用自己的 `chats[0].title` 作为消息前缀；设置 `TG_CHANNEL_NAME` 时会覆盖所有源的显示名。
+- `TG_POLL_SECONDS` 默认 `5` 秒；`TG_SKIP_HISTORY=1` 会对每个源分别跳过首次取到的消息。`TG=0` 仍只保留手动 `/push` 注入功能。
+- `limit=1` 每次只取最新一条，轮询间隔内若出现多条新消息，中间消息可能漏掉；如果上游支持，可以调大 `limit` 并缩短轮询间隔，但这不等于完整的历史补拉。
+
 默认监听：
 
 ```text
@@ -440,6 +454,12 @@ http://0.0.0.0:8093/pull
 2. API 端看到 `[pull] from=...`：说明 AutoJS6 手机端确实在长轮询。
 3. 手机端看到 `[ScheduledPush] Stream <job>: forwarded ...`：说明手机已拉到消息并进入发送队列。
 4. 手机端看到 `Processing Send Task for: ...`：说明 VXBot 开始执行微信发送；若之后失败，多半是会话名、微信搜索 UI、媒体下载或分享 Intent 问题。
+
+服务端回归测试使用模拟上游和计时器，不依赖真实 Telegram 服务或 Android 设备：
+
+```bash
+node tests/stream_api.test.js
+```
 
 ### `ScheduledPushBot` 使用建议
 

@@ -7,6 +7,8 @@
 //
 // 启动: node plugin_api_demo/stream_api.js
 //   默认会监控频道 zaihuapd，检测到新消息就入队，手机 /pull 即可秒级取走。
+//   多源启动(仍只有一个服务，手机继续使用原来的 /pull 和 stream 任务):
+//   TG_SOURCE_URLS='["http://localhost:34567/json/zaihuapd?limit=1","http://localhost:34567/json/ce_observe?limit=1"]' node plugin_api_demo/stream_api.js
 //
 // 频道源(本机 tg-lite-listener，Telethon 监听，每次取最新一条):
 //   http://localhost:34567/json/zaihuapd?limit=1   (接口说明见 tg-lite-listener/README.md)
@@ -16,9 +18,10 @@
 //   注意: media[].url 用服务端 public_base_url 拼成，手机必须能访问该地址(别用 127.0.0.1)
 //
 // 环境变量(均可选):
-//   TG_SOURCE_URL    频道 JSON 源       默认 http://localhost:34567/json/zaihuapd?limit=1
-//   TG_POLL_SECONDS  轮询间隔(秒)       默认 15 (本机服务，可按需调小)
-//   TG_CHANNEL_NAME  会话前缀显示名     默认取 chats[0].title
+//   TG_SOURCE_URLS   多个频道 JSON 源   JSON 字符串数组，优先于 TG_SOURCE_URL；每个源独立去重
+//   TG_SOURCE_URL    单个频道 JSON 源   默认 http://localhost:34567/json/zaihuapd?limit=1
+//   TG_POLL_SECONDS  轮询间隔(秒)       默认 5 (本机服务，可按需调小)
+//   TG_CHANNEL_NAME  会话前缀显示名     默认取各源 chats[0].title；显式设置时覆盖所有源
 //   TG_SKIP_HISTORY  =1 则首次只锚定不回灌历史(默认首次转发最新一条，便于立刻看到效果)
 //   TG=0             关闭内置 TG 读取(只留 /push 手动注入)
 //   AUTO=1           开启每 30s 合成假消息(离线自测用，默认关)
@@ -40,10 +43,56 @@ const PORT = process.env.PORT || 8093;
 const LONGPOLL_MAX = 60;     // 服务端最长 hold 秒数上限
 const KEEP_MESSAGES = 500;   // 内存里最多保留多少条历史，避免无限增长
 
-const TG_SOURCE_URL = process.env.TG_SOURCE_URL || "http://localhost:34567/json/zaihuapd?limit=1";
+const TG_ENABLED = process.env.TG !== "0";
 const TG_POLL_SECONDS = parseInt(process.env.TG_POLL_SECONDS || "5", 10) || 5;
 const TG_CHANNEL_NAME = process.env.TG_CHANNEL_NAME || "";
 const TG_SKIP_HISTORY = process.env.TG_SKIP_HISTORY === "1";
+
+/**
+ * @param {{ TG_SOURCE_URLS?: string, TG_SOURCE_URL?: string }} env
+ * @returns {string[]}
+ */
+function readSourceUrls(env) {
+  /** @type {unknown} */
+  let sources;
+  if (env.TG_SOURCE_URLS !== undefined) {
+    try { sources = JSON.parse(env.TG_SOURCE_URLS); }
+    catch (e) { throw new Error("TG_SOURCE_URLS 必须是 JSON 字符串数组"); }
+  } else {
+    sources = [env.TG_SOURCE_URL || "http://localhost:34567/json/zaihuapd?limit=1"];
+  }
+
+  if (!Array.isArray(sources) || sources.length === 0) {
+    throw new Error("频道源必须是非空数组，请检查 TG_SOURCE_URLS");
+  }
+
+  /** @type {string[]} */
+  const urls = [];
+  for (const source of sources) {
+    if (typeof source !== "string" || !source.trim()) {
+      throw new Error("每个频道源必须是非空 URL 字符串");
+    }
+    /** @type {URL} */
+    let url;
+    try { url = new URL(source.trim()); }
+    catch (e) { throw new Error("无效的频道源 URL: " + source); }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error("频道源仅支持 HTTP/HTTPS: " + source);
+    }
+    if (urls.indexOf(url.href) === -1) urls.push(url.href);
+  }
+  return urls;
+}
+
+/** @type {string[]} */
+let tgSourceUrls = [];
+if (TG_ENABLED) {
+  try { tgSourceUrls = readSourceUrls(process.env); }
+  catch (e) {
+    console.error("[tg] 配置错误: " + e);
+    process.exit(1);
+  }
+}
 
 let lastId = 0;
 let messages = [];           // [{id, type, text, mediaUrl?, target?}]
@@ -186,16 +235,20 @@ function channelSlug(url) {
   return (m && m[1]) || "频道";
 }
 
-let lastTgId = null; // 已转发的最大 message.id；null = 尚未首次轮询
-
-async function telegramLoop() {
-  console.log("[tg] 监控频道: " + TG_SOURCE_URL + " ，每 " + TG_POLL_SECONDS + "s 轮询" + (TG_SKIP_HISTORY ? " (跳过历史)" : ""));
+/**
+ * @param {string} sourceUrl
+ * @returns {Promise<void>}
+ */
+async function telegramLoop(sourceUrl) {
+  let lastTgId = null; // 每个源独立的 message.id 游标；null = 尚未首次轮询
+  const logPrefix = "[tg][" + channelSlug(sourceUrl) + "]";
+  console.log(logPrefix + " 监控频道: " + sourceUrl + " ，每 " + TG_POLL_SECONDS + "s 轮询" + (TG_SKIP_HISTORY ? " (跳过历史)" : ""));
   while (true) {
     try {
-      const j = await fetchJson(TG_SOURCE_URL);
+      const j = await fetchJson(sourceUrl);
       const msgs = (j.messages || []).filter((m) => m && typeof m.id === "number").sort((a, b) => a.id - b.id);
-      const title = TG_CHANNEL_NAME || (j.chats && j.chats[0] && j.chats[0].title) || channelSlug(TG_SOURCE_URL);
-      console.log("[tg] 拉取成功，本次 " + msgs.length + " 条，最新 id=" + (msgs.length ? msgs[msgs.length - 1].id : "-"));
+      const title = TG_CHANNEL_NAME || (j.chats && j.chats[0] && j.chats[0].title) || channelSlug(sourceUrl);
+      console.log(logPrefix + " 拉取成功，本次 " + msgs.length + " 条，最新 id=" + (msgs.length ? msgs[msgs.length - 1].id : "-"));
 
       const prev = lastTgId;
       let toSend;
@@ -214,8 +267,8 @@ async function telegramLoop() {
           .filter((x) => x.type && x.url);
 
         if (media.length === 0) {
-          if (mediaArr.length > 0) console.log("[tg] #" + m.id + " 媒体类型不支持微信转发(" + mediaArr.map((x) => x.type).join(",") + ")，仅转文字");
-          if (!text) { console.log("[tg] #" + m.id + " 无文本无可转媒体，跳过"); continue; }
+          if (mediaArr.length > 0) console.log(logPrefix + " #" + m.id + " 媒体类型不支持微信转发(" + mediaArr.map((x) => x.type).join(",") + ")，仅转文字");
+          if (!text) { console.log(logPrefix + " #" + m.id + " 无文本无可转媒体，跳过"); continue; }
           addMessage({ type: "text", text: "【" + title + "】\n" + text });
           continue;
         }
@@ -230,13 +283,17 @@ async function telegramLoop() {
       if (msgs.length) lastTgId = Math.max.apply(null, [prev || 0].concat(msgs.map((m) => m.id)));
       else if (prev === null) lastTgId = 0;
     } catch (e) {
-      console.error("[tg] 轮询失败: " + e);
+      console.error(logPrefix + " 轮询失败: " + e);
     }
     await sleep(TG_POLL_SECONDS * 1000);
   }
 }
 
-if (process.env.TG !== "0") telegramLoop();
+for (const sourceUrl of tgSourceUrls) {
+  telegramLoop(sourceUrl).catch((e) => {
+    console.error("[tg][" + channelSlug(sourceUrl) + "] 读取循环退出: " + e);
+  });
+}
 
 // ---- 离线自测: AUTO=1 时每 30s 注入一条合成消息(不依赖网络) ----
 if (process.env.AUTO === "1") {

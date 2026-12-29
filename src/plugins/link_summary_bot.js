@@ -172,29 +172,86 @@ LinkSummaryBot.prototype.fetchArticleText = function (url) {
     return this.extractText(html);
 };
 
-LinkSummaryBot.prototype.extractText = function (html) {
-    if (!html) return "";
-
-    // 优先截取 mp.weixin 正文容器 id="js_content"
-    var body = html;
-    var idx = html.indexOf('id="js_content"');
-    if (idx > -1) body = html.substring(idx);
-
-    body = body.replace(/<(script|style)[\s\S]*?<\/(script|style)>/gi, " ");
-    var text = body.replace(/<[^>]+>/g, " ");
-    text = text
+/** @param {string} text @returns {string} */
+function decodeArticleEntities(text) {
+    return text
         .replace(/&nbsp;/g, " ")
         .replace(/&amp;/g, "&")
         .replace(/&lt;/g, "<")
         .replace(/&gt;/g, ">")
         .replace(/&quot;/g, '"')
         .replace(/&#39;/g, "'");
-    text = text.replace(/\s+/g, " ").trim();
+}
 
-    if (text.length > this.config.maxContentChars) {
-        text = text.substring(0, this.config.maxContentChars);
+/**
+ * 微信多图帖把换行等字符编码在字符串中。仅解码文本，不执行网页脚本。
+ * @param {string} value
+ * @returns {string}
+ */
+function decodePictureText(value) {
+    /** @param {string} token @returns {string} */
+    function unescapeChar(token) {
+        var ch = token.charAt(1);
+        if (ch === "x" || ch === "u") return String.fromCharCode(parseInt(token.slice(2), 16));
+        if (ch === "n") return "\n";
+        if (ch === "r") return "\r";
+        if (ch === "t") return "\t";
+        return ch;
     }
-    return text;
+    var text = value.replace(/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[nrt'"\\/])/g, unescapeChar);
+    return decodeArticleEntities(text).replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * 只对微信图片消息（item_show_type=8）读文案，普通文章的 description 通常只是摘要。
+ * @param {string} html
+ * @returns {string|null} null 表示不是图片消息；空串表示没有可总结的文案。
+ */
+function extractPicturePost(html) {
+    var start = html.indexOf("window.cgiDataNew");
+    var end = start < 0 ? -1 : html.indexOf("</script>", start);
+    var data = end < 0 ? "" : html.substring(start, end);
+    var type = /\bitem_show_type["']?\s*:\s*["']?(\d+)/.exec(data) ||
+        /window\.item_show_type\s*=\s*["']?(\d+)/.exec(html);
+    if (!type || type[1] !== "8") return null;
+
+    // 限定在初始化数据块内查找，避免读到推荐文章或脚本模板。
+    var field = /\bcontent_noencode["']?\s*:\s*(["'])/.exec(data);
+    if (field) {
+        var first = field.index + field[0].length;
+        for (var i = first; i < data.length; i++) {
+            if (data.charAt(i) === "\\") i++;
+            else if (data.charAt(i) === field[1]) {
+                var content = decodePictureText(data.substring(first, i));
+                if (content) return content;
+                break;
+            }
+        }
+    }
+    var headEnd = html.indexOf("</head>");
+    var head = html.substring(0, headEnd < 0 ? 262144 : headEnd);
+    var meta = /<meta\b[^>]*\b(?:name|property)\s*=\s*["'](?:og:)?description["'][^>]*>/i.exec(head);
+    var attr = meta && /\bcontent\s*=\s*(["'])([\s\S]*?)\1/i.exec(meta[0]);
+    return attr ? decodePictureText(attr[2]) : "";
+}
+
+/** @param {string} html @returns {string} */
+LinkSummaryBot.prototype.extractText = function (html) {
+    if (!html) return "";
+
+    var pictureText = extractPicturePost(html);
+    if (pictureText !== null) {
+        if (!pictureText) console.error("[LinkSummary] Picture post has no readable caption");
+        else console.log("[LinkSummary] Picture post chars=" + pictureText.length);
+        return pictureText.substring(0, this.config.maxContentChars);
+    }
+
+    // 普通公众号文章仍使用原正文容器。
+    var idx = html.indexOf('id="js_content"');
+    var body = idx > -1 ? html.substring(idx) : html;
+    body = body.replace(/<(script|style)[\s\S]*?<\/(script|style)>/gi, " ");
+    var text = decodeArticleEntities(body.replace(/<[^>]+>/g, " "));
+    return text.replace(/\s+/g, " ").trim().substring(0, this.config.maxContentChars);
 };
 
 /**

@@ -1,3 +1,41 @@
+import { mediaReferers } from '../modules/media_referer.js';
+import { assembleYoutubeVideo } from '../modules/youtube_hls.js';
+
+/** @param {string} path @returns {string} 文件前 12 字节，不信任 URL 后缀或响应 MIME。 */
+function filePrefix(path) {
+    var input = new java.io.RandomAccessFile(path, "r");
+    try {
+        var prefix = "";
+        for (var i = 0; i < 12; i++) {
+            var b = input.read();
+            if (b < 0) break;
+            prefix += String.fromCharCode(b);
+        }
+        return prefix;
+    } finally {
+        input.close();
+    }
+}
+
+/**
+ * 在媒体扫描和进入发送队列之前，确认 Android 能读出视频轨道及有效时长。
+ * @param {string} path
+ * @param {boolean} requireAudio 合成的双轨视频必须有声音
+ * @returns {boolean}
+ */
+function isPlayableMp4(path, requireAudio) {
+    if (filePrefix(path).slice(4, 8) !== "ftyp") return false;
+    var reader = new android.media.MediaMetadataRetriever();
+    var keys = android.media.MediaMetadataRetriever;
+    try {
+        reader.setDataSource(path);
+        return Number(reader.extractMetadata(keys.METADATA_KEY_DURATION)) > 0 &&
+            Number(reader.extractMetadata(keys.METADATA_KEY_VIDEO_WIDTH)) > 0 &&
+            (!requireAudio || String(reader.extractMetadata(keys.METADATA_KEY_HAS_AUDIO)) === "yes");
+    } finally {
+        reader.release();
+    }
+}
 
 function VideoBot(config) {
     this.config = config || {};
@@ -22,16 +60,6 @@ function VideoBot(config) {
     }
     this.maxDownloadBytes = maxDownloadMB * 1024 * 1024;
 }
-
-VideoBot.prototype.isDouyinVideoUrl = function (url) {
-    try {
-        var host = String(new java.net.URL(url).getHost() || "").toLowerCase();
-        var suffix = ".douyinvod.com";
-        return host === "douyinvod.com" || host.slice(-suffix.length) === suffix;
-    } catch (e) {
-        return false;
-    }
-};
 
 VideoBot.prototype.safeClose = function (closeable) {
     if (!closeable || !closeable.close) return;
@@ -62,15 +90,41 @@ VideoBot.prototype.scanMediaFile = function (path) {
     context.sendBroadcast(intent);
 };
 
-VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath) {
+/**
+ * 解析严格的 Content-Range，避免把错位响应拼进临时文件。
+ * @param {string} header
+ * @returns {{start: number, end: number, total: number}|null}
+ */
+function parseContentRange(header) {
+    var match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(String(header || "").trim());
+    if (!match) return null;
+    var start = Number(match[1]);
+    var end = Number(match[2]);
+    var total = Number(match[3]);
+    if (!isFinite(start) || !isFinite(end) || !isFinite(total) || end < start || total <= end) return null;
+    return { start: start, end: end, total: total };
+}
+
+/**
+ * 使用 OkHttp 流式下载视频；失败重试时尽量从 .part 文件续传。
+ * @param {string} realUrl 真实视频地址
+ * @param {string} savePath 最终保存路径
+ * @param {string} [sourceUrl] 原始页面地址，用于 Referer
+ * @returns {{path: string|null, error: string|null}}
+ */
+VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath, sourceUrl) {
     // === okhttp 真流式下载：直接用 okhttp 的 byteStream 边读边写盘，绕开 AutoJS6
-    //     http.get 可能的整体缓冲，内存恒定(~8KB)，避免大视频一次性进内存导致 OOM。===
-    var maxAttempts = 3;
-    var retryDelays = [0, 1000, 2000];
+    //     http.get 可能的整体缓冲，内存恒定，避免大视频一次性进内存导致 OOM。===
+    var maxAttempts = 4;
+    var retryDelays = [0, 1000, 2000, 3000];
     var timeout = 180000;
+    var bufferSize = 64 * 1024;
     var tempPath = savePath + ".part";
     var finalFile = new java.io.File(savePath);
     var tempFile = new java.io.File(tempPath);
+    var configuredReferer = String(this.config.referer || "").trim();
+    var refererCandidates = mediaReferers(realUrl, sourceUrl, configuredReferer);
+    var userAgent = "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36";
     var lastError = "视频下载失败，请稍后重试";
 
     files.ensureDir("/sdcard/DCIM/Camera/");
@@ -90,34 +144,57 @@ VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath) {
             sleep(retryDelays[attempt - 1]);
         }
 
-        this.cleanupFile(tempPath);
-        this.cleanupFile(savePath);
+        // 第一次确保同名残留不会污染新任务；后续失败保留 .part 以便 Range 续传。
+        if (attempt === 1) {
+            this.cleanupFile(tempPath);
+            this.cleanupFile(savePath);
+        }
 
         var response = null;
         var body = null;
         var input = null;
         var output = null;
         var success = false;
+        var discardPartial = false;
+        var resumeBytes = tempFile.exists() ? Number(tempFile.length()) : 0;
+        var refererIndex = Math.min(attempt - 1, refererCandidates.length - 1);
+        var referer = refererCandidates[refererIndex];
 
         try {
-            console.log("[VideoBot] (okhttp) Download attempt " + attempt + "/" + maxAttempts + ": " + realUrl);
+            console.log("[VideoBot] (okhttp) Download attempt " + attempt + "/" + maxAttempts +
+                ", resume=" + resumeBytes + ", referer=" + (referer || "<none>"));
 
-            var requestBuilder = new Request.Builder().url(realUrl);
-            // 抖音 CDN 会校验来源页；仅对 douyinvod 域名补 Referer，避免影响其它平台。
-            if (this.isDouyinVideoUrl(realUrl)) {
-                requestBuilder.header("Referer", "https://www.douyin.com/");
+            var requestBuilder = new Request.Builder()
+                .url(realUrl)
+                .header("User-Agent", userAgent)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=" + resumeBytes + "-");
+            if (referer) {
+                requestBuilder.header("Referer", referer);
             }
             var request = requestBuilder.build();
             response = client.newCall(request).execute();
 
             var code = response.code();
-            if (code !== 200) {
+            if (code !== 200 && code !== 206) {
                 lastError = "视频下载失败: " + code;
-                console.error("[VideoBot] Download failed: " + code);
-                if (!this.shouldRetryDownloadStatus(code)) {
+                console.error("[VideoBot] Download failed: " + code + ", partial=" + resumeBytes +
+                    ", referer=" + referer);
+                var alternateRefererAvailable = code === 403 && attempt < maxAttempts &&
+                    refererIndex < refererCandidates.length - 1;
+                discardPartial = !this.shouldRetryDownloadStatus(code) && !alternateRefererAvailable;
+                if (discardPartial) {
                     return { path: null, error: lastError };
                 }
                 continue;
+            }
+
+            // 服务器忽略 Range 时返回 200，必须从头覆盖，不能把完整文件追加到半截文件后。
+            var append = resumeBytes > 0 && code === 206;
+            if (resumeBytes > 0 && code === 200) {
+                this.cleanupFile(tempPath);
+                resumeBytes = 0;
             }
 
             body = response.body();
@@ -125,26 +202,44 @@ VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath) {
                 throw new java.io.IOException("empty response body");
             }
 
+            // 206 的 Content-Length 只是剩余长度，Content-Range 才是完整文件大小。
             var expectedLength = -1;
             try {
-                expectedLength = body.contentLength();
+                expectedLength = Number(body.contentLength());
             } catch (e) {
             }
+            var contentRange = "";
+            try {
+                contentRange = String(response.header("Content-Range") || "");
+            } catch (e) {
+            }
+            var range = code === 206 ? parseContentRange(contentRange) : null;
+            if (code === 206) {
+                if (!range || range.start !== resumeBytes ||
+                    (expectedLength >= 0 && expectedLength !== range.end - range.start + 1)) {
+                    discardPartial = true;
+                    throw new java.io.IOException("invalid resume Content-Range: " + contentRange);
+                }
+            }
+            var expectedTotal = range ? range.total : expectedLength;
+            var contentType = String(response.header("Content-Type") || "").split(";")[0].trim().toLowerCase();
+            var host = String(response.request().url().host()).toLowerCase();
 
-            if (this.maxDownloadBytes > 0 && expectedLength > this.maxDownloadBytes) {
+            if (this.maxDownloadBytes > 0 && expectedTotal > this.maxDownloadBytes) {
                 var capMb = Math.round(this.maxDownloadBytes / 1024 / 1024);
-                var vidMb = Math.round(expectedLength / 1024 / 1024);
+                var vidMb = Math.round(expectedTotal / 1024 / 1024);
                 console.warn("[VideoBot] Video too large: " + vidMb + "MB > cap " + capMb + "MB, skip");
+                discardPartial = true;
                 return { path: null, error: "视频太大(" + vidMb + "MB，上限 " + capMb + "MB)，已跳过下载" };
             }
 
-            // 真流式：byteStream() 不会把整段视频读进内存
-            input = new java.io.BufferedInputStream(body.byteStream());
-            output = new java.io.BufferedOutputStream(new java.io.FileOutputStream(tempFile));
+            // 真流式：byteStream() 不会把整段视频读进内存；64KB 减少 JS/Java 桥接次数。
+            input = new java.io.BufferedInputStream(body.byteStream(), bufferSize);
+            output = new java.io.BufferedOutputStream(new java.io.FileOutputStream(tempFile, append), bufferSize);
 
-            var buffer = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+            var buffer = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, bufferSize);
             var bytesRead = 0;
-            var totalBytes = 0;
+            var totalBytes = resumeBytes;
             var oversized = false;
 
             while ((bytesRead = input.read(buffer)) !== -1) {
@@ -171,15 +266,39 @@ VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath) {
             if (oversized) {
                 var capMb2 = Math.round(this.maxDownloadBytes / 1024 / 1024);
                 console.warn("[VideoBot] Video exceeded cap " + capMb2 + "MB during stream, abort");
+                discardPartial = true;
                 return { path: null, error: "视频太大(超过 " + capMb2 + "MB)，已跳过下载" };
             }
 
-            var actualLength = tempFile.length();
+            var actualLength = Number(tempFile.length());
             if (totalBytes <= 0 || actualLength <= 0) {
                 throw new java.io.IOException("downloaded empty file");
             }
-            if (expectedLength > 0 && actualLength !== expectedLength) {
-                throw new java.io.IOException("downloaded size mismatch: expected=" + expectedLength + ", actual=" + actualLength);
+            if (expectedTotal > 0 && actualLength !== expectedTotal) {
+                throw new java.io.IOException("downloaded size mismatch: expected=" + expectedTotal + ", actual=" + actualLength);
+            }
+
+            // 成功下载的可能是播放清单或错误页；不能按文件大小猜测，更不能把它当视频发给微信。
+            var isPlaylist = filePrefix(tempPath).indexOf("#EXTM3U") === 0;
+            try {
+                if (isPlaylist) {
+                    if (!/^(?:[a-z0-9-]+\.)+googlevideo\.com$/.test(host) || actualLength > 1024 * 1024) {
+                        throw new Error("不支持的 HLS 清单");
+                    }
+                    console.log("[VideoBot] YouTube HLS: assembling video and audio");
+                    assembleYoutubeVideo(String(files.read(tempPath)), client, tempPath, this.maxDownloadBytes);
+                    actualLength = Number(tempFile.length());
+                    if (this.maxDownloadBytes > 0 && actualLength > this.maxDownloadBytes) throw new Error("合成文件过大");
+                }
+                if (!isPlayableMp4(tempPath, isPlaylist)) throw new Error("无有效 MP4 视频轨道");
+            } catch (formatError) {
+                discardPartial = true;
+                // 异常可能包含带签名的分片地址，不记录地址及响应正文。
+                var reason = String(formatError).split(/https?:/i)[0].slice(0, 120);
+                console.error("[VideoBot] Invalid media: hls=" + isPlaylist + ", type=" + contentType +
+                    ", bytes=" + actualLength + ", reason=" + reason);
+                return { path: null, error: isPlaylist ? "视频播放清单无法合成为可发送的 MP4，未发送" :
+                    "下载内容不是可播放的 MP4 视频，未发送" };
             }
 
             this.cleanupFile(savePath);
@@ -188,7 +307,7 @@ VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath) {
             }
 
             success = true;
-            console.log("[VideoBot] Download Complete (okhttp), size=" + actualLength + " expected=" + expectedLength);
+            console.log("[VideoBot] Download Complete (okhttp), size=" + actualLength + " expected=" + expectedTotal);
             return { path: savePath, error: null };
         } catch (e) {
             lastError = "视频下载失败，请稍后重试";
@@ -199,13 +318,16 @@ VideoBot.prototype.downloadVideoWithRetry = function (realUrl, savePath) {
             this.safeClose(body);
             this.safeClose(response);
 
-            if (!success) {
+            if (!success && discardPartial) {
                 this.cleanupFile(tempPath);
                 this.cleanupFile(savePath);
             }
         }
     }
 
+    // 本次任务最终失败时不留下无主临时文件；同一任务内的重试会保留它续传。
+    this.cleanupFile(tempPath);
+    this.cleanupFile(savePath);
     return { path: null, error: lastError };
 };
 
@@ -252,6 +374,7 @@ VideoBot.prototype.handleAsync = function (ctx, callback) {
     var self = this;
     threads.start(function () {
         try {
+            var requestStartedAt = new Date().getTime();
             var requestUrl = self.apiUrl;
             var headers = {};
 
@@ -311,9 +434,15 @@ VideoBot.prototype.handleAsync = function (ctx, callback) {
                 var videoTitle = data.title || body.title || "无标题";
                 var fileName = "vxbot_video_" + new Date().getTime() + ".mp4";
                 var savePath = "/sdcard/DCIM/Camera/" + fileName;
+                var resolvedAt = new Date().getTime();
 
                 console.log("[VideoBot] Downloading to: " + savePath);
-                var downloadResult = self.downloadVideoWithRetry(realUrl, savePath);
+                var downloadResult = self.downloadVideoWithRetry(realUrl, savePath, content);
+                var downloadedAt = new Date().getTime();
+                console.log("[VideoTiming] parse=" + (resolvedAt - requestStartedAt) +
+                    "ms, download=" + (downloadedAt - resolvedAt) + "ms, total=" +
+                    (downloadedAt - requestStartedAt) + "ms, size=" +
+                    (downloadResult.path ? new java.io.File(downloadResult.path).length() : 0));
                 if (downloadResult.path) {
                     self.scanMediaFile(downloadResult.path);
                     callback(ctx, {

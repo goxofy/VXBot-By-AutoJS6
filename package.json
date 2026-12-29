@@ -6,6 +6,7 @@
   "scripts": {
     "test": "esbuild test/test.js --bundle --platform=node --target=node18 --format=cjs --outfile=dist/main.js",
     "demo": "esbuild demo.js --bundle --platform=neutral --target=es2015 --format=cjs --outfile=dist/VXBot.js",
+    "demo:error-only": "esbuild demo.js --bundle --platform=neutral --target=es2015 --format=cjs --define:console.log=vxbotLogNoop --define:console.warn=vxbotLogNoop --inject:./vxbot_log_noop.js --outfile=dist/VXBot-error-only.js",
     "flow2api:gemini": "node test/flow2api_gemini.js"
   },
   "keywords": [

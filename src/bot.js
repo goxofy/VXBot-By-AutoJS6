@@ -63,6 +63,7 @@ function snapshotReplyTask(ctx, reply) {
 function Bot() {
     this.plugins = [];
     this.sendQueue = []; // [New] Queue for outgoing messages
+    this.videoCleanup = [];
     this.uiLock = false; // [New] Global UI Lock
     this.sessionDedupeStates = {};
 }
@@ -184,30 +185,8 @@ Bot.prototype.start = function (config) {
                                 try {
                                     var rect = item.bounds();
                                     click(rect.centerX(), rect.centerY());
-                                    sleep(1000);
-
-                                    var actualTitle = matchName;
-                                    if (vchat.isChat()) {
-                                        actualTitle = vchat.getTitle() || matchName;
-                                    }
-
-                                    // [Action] Read Only
-                                    self.readAndDispatch(actualTitle, isAtMe);
-
-                                    // [Fix] Quick recheck for messages that arrived during processing
-                                    // Only wait once (300ms) and only reprocess if message count increased
-                                    if (vchat.isChat()) {
-                                        var countBefore = vchat.getRecentMessages().length;
-                                        sleep(300);
-                                        var countAfter = vchat.getRecentMessages().length;
-                                        if (countAfter > countBefore) {
-                                            console.log("Quick recheck: Found " + (countAfter - countBefore) + " new message(s)");
-                                            self.readAndDispatch(vchat.getTitle() || actualTitle, false);
-                                        }
-                                    }
-
-                                    vchat.finish();
-                                    sleep(500);
+                                    self.readPolledSession(matchName, isAtMe);
+                                    if (!vchat.finish(true)) console.warn("[Poll] 未确认返回微信首页");
 
                                     // Robust: Break to rescan
                                     break;
@@ -365,27 +344,81 @@ Bot.prototype.assignInboundDedupeKeys = function (sessionName, msgs) {
 };
 
 /**
- * Read messages and dispatch to Async Plugins
+ * 轮询点击未读会话后，等聊天页就绪再读取；复查直接使用第二次的结果。
+ * @param {string} matchName
+ * @param {boolean} isAtMe
+ * @returns {void}
  */
-Bot.prototype.readAndDispatch = function (title, isAtMe) {
+Bot.prototype.readPolledSession = function (matchName, isAtMe) {
+    var title = "";
+    for (var i = 0; i < 10; i++) {
+        sleep(100);
+        if (!vchat.isChat()) continue;
+        title = vchat.getTitle();
+        if (title && title !== "Unknown") break;
+    }
+    if (!title || title === "Unknown") title = matchName;
+    var before = this.readAndDispatch(title, isAtMe);
     if (!vchat.isChat()) return;
+    sleep(300);
+    if (!vchat.isChat()) return;
+    var latest = vchat.getRecentMessages(/\(\d+\)$/.test(title));
+    if (latest.length > before.length) {
+        // 只跳过同一消息边界内能对齐的前缀，避免列表滚动后按旧长度截掉新消息。
+        var seen = 0;
+        if (latest.selfBoundaryKey === before.selfBoundaryKey) {
+            while (seen < before.length) {
+                var old = before[seen];
+                var next = latest[seen];
+                if (old.nodeKey !== next.nodeKey || old.sender !== next.sender ||
+                    (old.rawText || old.text) !== (next.rawText || next.text)) break;
+                seen++;
+            }
+        }
+        this.dispatchMessages(title, false, latest, seen);
+    }
+};
+
+/**
+ * Read messages and dispatch to Async Plugins
+ * @param {string} title
+ * @param {boolean} isAtMe
+ * @param {boolean} [afterSend=false] 发送后遇到有效的自己消息边界时不空等
+ * @returns {Array<object> & {selfBoundaryKey?: string}} 过滤前的消息批次，供轮询复查使用
+ */
+Bot.prototype.readAndDispatch = function (title, isAtMe, afterSend) {
+    if (!vchat.isChat()) return [];
 
     var rawTitle = String(title || "").trim();
-    var normalizedTitle = normalizeSessionName(rawTitle);
     var isGroupChat = /\(\d+\)$/.test(rawTitle) || vchat.isGroupChat();
 
     // Retry Loop for loading
     var msgs = [];
     for (var t = 0; t < 5; t++) {
         msgs = vchat.getRecentMessages(isGroupChat);
-        if (msgs && msgs.length > 0) break;
-        sleep(500);
+        if (msgs && (msgs.length > 0 || (afterSend === true && msgs.selfBoundaryKey))) break;
+        // 未读到有效列表时仍重试；最后一次之后无需再等待。
+        if (t < 4) sleep(500);
     }
 
+    this.dispatchMessages(title, isAtMe, msgs);
+    return msgs || [];
+};
+
+/**
+ * @param {string} title
+ * @param {boolean} isAtMe
+ * @param {Array<object> & {selfBoundaryKey?: string}} msgs
+ * @param {number} [seen=0] 完整批次参与图片去重，只有未处理的部分派发给插件
+ * @returns {void}
+ */
+Bot.prototype.dispatchMessages = function (title, isAtMe, msgs, seen) {
+    var normalizedTitle = normalizeSessionName(String(title || "").trim());
     this.observeSessionBoundary(normalizedTitle, msgs && msgs.selfBoundaryKey);
     if (!msgs || msgs.length === 0) return;
 
     this.assignInboundDedupeKeys(normalizedTitle, msgs);
+    if (seen) msgs = msgs.slice(seen);
     var self = this;
     var latestMsg = msgs[msgs.length - 1];
     var isPrivateChat = (normalizedTitle === latestMsg.sender || normalizedTitle.indexOf(latestMsg.sender) > -1 || latestMsg.sender.indexOf(normalizedTitle) > -1);
@@ -547,7 +580,23 @@ Bot.prototype.isUserActive = function () {
     }
 };
 
+/**
+ * 分享按钮点击不等于微信已读完文件。复用发送循环延迟回收，避免每个视频挂一个休眠线程。
+ * @returns {void}
+ */
+Bot.prototype.cleanupSharedVideos = function () {
+    while (this.videoCleanup.length && this.videoCleanup[0].after <= Date.now()) {
+        var item = this.videoCleanup.shift();
+        try {
+            if (files.exists(item.path) && files.remove(item.path)) media.scanFile(item.path);
+        } catch (e) {
+            console.error("[VideoBot] Cleanup failed: " + e);
+        }
+    }
+};
+
 Bot.prototype.processSendQueue = function () {
+    this.cleanupSharedVideos();
     if (this.uiLock) return; // Wait for UI available
 
     // [Defer] 用户活跃(屏幕亮)且有待发消息时暂缓发送；超过最大保持时长则强制发送，避免饿死
@@ -616,18 +665,12 @@ Bot.prototype.processSendQueue = function () {
                 console.error("Failed to share video to: " + cleanSessionName);
             } else {
                 this.markSessionSendSucceeded(cleanSessionName, "video");
-                // [Cleanup] Delete video file after sending, similar to ImageBot
-                var fileToDelete = replyData.path;
-                threads.start(function () {
-                    sleep(5000); // Wait 5 seconds for WeChat to finish processing
-                    files.remove(fileToDelete);
-                    media.scanFile(fileToDelete); // Update gallery to remove thumbnail
-                    console.log("[VideoBot] Cleaned up file: " + fileToDelete);
-                });
+                this.videoCleanup.push({ path: replyData.path, after: Date.now() + 120000 });
             }
 
-            // Back to home explicitly after share interaction
-            vchat.finish();
+            // 微信意外退出时，不在其他应用里连续按返回。
+            if (String(currentPackage()) === vchat.package) vchat.finish();
+            else device.cancelKeepingAwake();
 
         } else if (replyData.type === 'image') {
             console.log("Sending Image via Share Intent (Safe): " + replyData.path);
@@ -720,6 +763,7 @@ Bot.prototype.processSendQueue = function () {
             } else {
                 sendSuccess = vchat.sendText(finalText);
             }
+            var sentAt = new Date().getTime();
             if (sendSuccess) {
                 this.markSessionSendSucceeded(cleanSessionName, "text");
             } else {
@@ -732,10 +776,17 @@ Bot.prototype.processSendQueue = function () {
                 sleep(500);
                 var title = vchat.getTitle();
                 console.log("Rechecking for new messages in: " + title);
-                this.readAndDispatch(title, false);
+                this.readAndDispatch(title, false, sendSuccess === true);
             }
 
-            vchat.finish();
+            var recheckedAt = new Date().getTime();
+            var homeReached = vchat.finish(true, cleanSessionName);
+            var finishedAt = new Date().getTime();
+            console.log("[SendTiming] postSend=" + (finishedAt - sentAt) + "ms" +
+                ", recheck=" + (recheckedAt - sentAt) + "ms" +
+                ", returnHome=" + (finishedAt - recheckedAt) + "ms" +
+                ", sent=" + (sendSuccess === true) + ", home=" + homeReached);
+            if (!homeReached) console.warn("[SendTiming] 未确认返回微信首页，停止快速返回以避免误退");
         }
 
     } catch (e) {

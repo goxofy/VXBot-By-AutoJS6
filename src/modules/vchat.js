@@ -489,15 +489,11 @@ export default {
      * @returns boolean
      */
     backToHome() {
+        if (this.isHome()) return true
         for (let i = 0; i < 20; i++) {
             sleep(random(500, 1000))
-            if (this.isHome()) {
-                return true
-            }
-
-            // [Fix] Smart Tab Switching
-            // If we are on other tabs (Contacts/Discover/Me), simply click WeChat Tab (0)
             let currentTab = this.getCurrentTab();
+            if (currentTab === 0) return true
             if (currentTab > 0) {
                 // console.log("BackToHome: Current is Tab " + currentTab + ", clicking Tab 0.");
                 if (this.setCurrentTab(0)) {
@@ -508,6 +504,62 @@ export default {
             back()
         }
         return false
+    },
+
+    /**
+     * 仅在从搜索打开会话的路径上识别微信搜索页。不同版本可能不暴露输入框。
+     * @param {string} sessionName 本次实际输入的搜索词
+     * @returns {boolean}
+     */
+    isSessionSearch(sessionName) {
+        if (!sessionName) return false
+        const edit = className("EditText").findOnce()
+        if (edit && edit.bounds().top < device.height / 3) {
+            const query = String(edit.text() || "").trim()
+            if (query === sessionName) return true
+            if (query && query !== "搜索") return false
+        }
+        return typeof currentActivity === "function" && /\.fts\.ui\.FTS\w*UI$/.test(String(currentActivity()))
+    },
+
+    /**
+     * 聊天 →（键盘、搜索结果）→ 首页。只对已识别的页面执行操作。
+     * @param {string} [sessionName] 从搜索进入时的会话名
+     * @returns {boolean} 是否已确认微信首页
+     */
+    backToHomeFast(sessionName) {
+        try {
+            let previous = ""
+            let actedAt = 0
+            let steps = 0
+            const maxSteps = sessionName ? 5 : 3
+            while (true) {
+                if (String(currentPackage()) !== this.package) return false
+                const tab = this.getCurrentTab()
+                if (tab === 0) return true
+                const page = tab > 0 ? "tab" : this.isChat() ? "chat" :
+                    this.isSessionSearch(sessionName) ? "search" : ""
+                const elapsed = Date.now() - actedAt
+                // 动画中可能短暂无节点；页面不变时给键盘和过渡动画留出时间。
+                if (!page || steps >= maxSteps) {
+                    if (!previous || elapsed >= 2000) return false
+                } else if (!previous || elapsed >= (page === previous ? 500 : 200)) {
+                    if (String(currentPackage()) !== this.package) return false
+                    if (page === "tab") {
+                        if (!this.setCurrentTab(0)) return false
+                    } else {
+                        back()
+                    }
+                    steps++
+                    previous = page
+                    actedAt = Date.now()
+                }
+                sleep(100)
+            }
+        } catch (e) {
+            console.warn("[FastReturn] 页面识别异常，停止返回: " + e)
+            return false
+        }
     },
 
     /**
@@ -523,48 +575,36 @@ export default {
     },
 
     /**
-     * 任务完成返回桌面息屏等待
-     * 
-     * @returns boolean
+     * 任务完成返回微信首页
+     * @param {boolean} [fast=false] 读完或发送文本后使用短间隔导航确认
+     * @param {string} [sessionName] 从搜索进入时的会话名
+     * @returns {boolean}
      */
-    finish() {
+    finish(fast, sessionName) {
         device.cancelKeepingAwake()
-        const ret = this.backToHome()
-        if (ret) {
-            // home() // 不返回桌面，留在微信
-        }
-        return ret
+        return fast === true ? this.backToHomeFast(sessionName) : this.backToHome()
     },
 
     /**
      * 获取底部 Tabs
      * 
-     * @returns UICollect | null
+     * @returns {Array<object>|null}
      */
     getTabs() {
-        // 尝试在常用 depth 范围内查找包含所有Tab关键字的层级
-        // 微信底部Tab关键字: 微信, 通讯录, 发现, 我
-        for (let d = 10; d <= 25; d++) {
-            let tabs = className("TextView").depth(d).find();
-            if (tabs.length >= 4) {
-                // 检查是否包含关键文本
-                let texts = tabs.map(t => t.text());
-                if (texts.indexOf("微信") > -1 && texts.indexOf("通讯录") > -1 &&
-                    texts.indexOf("发现") > -1 && texts.indexOf("我") > -1) {
-
-                    // 过滤出这四个Tab，确保顺序和数量
-                    // 既然找到了包含这四个词的层级，通常这个层级的元素就是 tab 容器
-                    // 为了安全，过滤出只包含这四个文本的元素
-                    let targetTabs = tabs.filter(t => {
-                        let txt = t.text();
-                        return txt === "微信" || txt === "通讯录" || txt === "发现" || txt === "我";
-                    });
-
-                    if (targetTabs.length === 4) {
-                        return targetTabs;
-                    }
-                }
-            }
+        // 一次查询后按层级分组，避免在没有底栏的聊天/搜索页遍历整棵树 16 次。
+        const labels = ["微信", "通讯录", "发现", "我"]
+        const nodes = className("TextView").textMatches(/^(微信|通讯录|发现|我)$/).find()
+        const groups = {}
+        for (let i = 0; i < nodes.size(); i++) {
+            const node = nodes.get(i)
+            const depth = node.depth()
+            if (depth < 10 || depth > 25) continue
+            const index = labels.indexOf(String(node.text()))
+            if (index < 0) continue
+            if (!groups[depth]) groups[depth] = []
+            const tabs = groups[depth]
+            tabs[index] = node
+            if (tabs[0] && tabs[1] && tabs[2] && tabs[3]) return tabs
         }
         return null
     },
@@ -1612,14 +1652,12 @@ export default {
      */
     /**
      * 获取当前会话中，自上一条“自己发的消息”之后的所有好友消息 (批量)
-     * @returns {Array} List of message objects
+     * @param {boolean} [isGroupChatHint=false]
+     * @returns {Array<object> & {selfBoundaryKey?: string}} List of message objects
      */
     getRecentMessages(isGroupChatHint) {
-        let list = className("RecyclerView").findOne(2000)
-        if (!list) {
-            list = className("ListView").findOne(1000)
-        }
-
+        // 加载重试统一由 readAndDispatch 负责，避免每轮重试再串行阻塞 2s + 1s。
+        const list = className("RecyclerView").findOnce() || className("ListView").findOnce()
         if (!list) return []
 
         let isGroupChatNow = isGroupChatHint === true || this.isGroupChat()
@@ -1907,10 +1945,10 @@ export default {
             sleep(500);
             let sendBtn = text("发送").findOne(3000) || className("Button").text("发送").findOne(3000) || textMatches("发送.*").findOne(2000);
 
-            if (sendBtn) {
-                sendBtn.click();
+            if (sendBtn && sendBtn.click()) {
                 sleep(500);
-                return true;
+                // 只能确认点击提交，不能据此确认对方已收到。
+                return String(currentPackage()) === this.package;
             }
         } catch (e) {
             console.error("ShareVideoTo Error: " + e);
